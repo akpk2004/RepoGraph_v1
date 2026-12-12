@@ -1,5 +1,3 @@
-# RepoGraph_v1
-A codebase onboarding agent that you can use to understand any public github repository and the architecture behind any project.
 # RepoGraph: Self-Correcting Codebase Onboarding Agent
 
 **RepoGraph** is a low-latency, zero-cost agentic RAG system built to onboard developers onto unfamiliar repositories. Unlike standard naive-RAG chatbots that split functions mid-syntax and hallucinate file paths, RepoGraph combines **AST-aware code chunking**, **Hybrid Lexical + Semantic Retrieval (Reciprocal Rank Fusion)**, **local Cross-Encoder reranking**, and a **cyclic LangGraph self-correction loop** with real-time Server-Sent Events (SSE) streaming. Basically it is a codebase onboarding agent that you can use to understand any public github repository and the architecture behind any project.

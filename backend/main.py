@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import traceback
@@ -13,15 +14,33 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=True)
 
 from backend.indexer.repo_loader import load_source_files, prepare_repo
-from backend.indexer.vector_store import get_embeddings, get_reranker, index_repository
+from backend.indexer.vector_store import get_embeddings, get_reranker, index_repository, load_hybrid_retriever
 from backend.graph.workflow import build_graph
+
+
+def _sync_index_pipeline(source: str, repo_id: str) -> dict:
+    repo_path = prepare_repo(source, repo_id)
+    files = load_source_files(repo_path)
+    chunk_count = index_repository(repo_id, files)
+    load_hybrid_retriever(repo_id)  # Warm LRU cache immediately
+    return {"repo_id": repo_id, "files_indexed": len(files), "chunks_created": chunk_count}
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    Path("./data").mkdir(parents=True, exist_ok=True)
+    Path("./data/indexes").mkdir(parents=True, exist_ok=True)
+    # 1. Warm PyTorch models into RAM
     get_embeddings()
     get_reranker()
+
+    # 2. Pre-index RepoGraph's own codebase so visitors have an instant live demo
+    if not (Path("./data/indexes/repograph_demo")).exists() and Path("./backend").exists():
+        await asyncio.to_thread(_sync_index_pipeline, ".", "repograph_demo")
+    else:
+        for existing in Path("./data/indexes").iterdir():
+            if existing.is_dir():
+                load_hybrid_retriever(existing.name)
+
     async with AsyncSqliteSaver.from_conn_string("./data/checkpoints.sqlite") as checkpointer:
         app.state.graph = build_graph(checkpointer)
         yield
@@ -40,14 +59,17 @@ class ChatRequest(BaseModel):
     question: str
 
 
+@app.get("/health")
+def health_check():
+    indexed = [p.name for p in Path("./data/indexes").iterdir() if p.is_dir()] if Path("./data/indexes").exists() else []
+    return {"status": "ok", "indexed_repos": indexed}
+
+
 @app.post("/repos/index")
-def index_repo_endpoint(req: IndexRequest):
+async def index_repo_endpoint(req: IndexRequest):
     try:
-        repo_id = re.sub(r"[^a-zA-Z0-9_-]", "_", req.source.rstrip("/").split("/")[-1])
-        repo_path = prepare_repo(req.source, repo_id)
-        files = load_source_files(repo_path)
-        chunk_count = index_repository(repo_id, files)
-        return {"repo_id": repo_id, "files_indexed": len(files), "chunks_created": chunk_count}
+        repo_id = re.sub(r"[^a-zA-Z0-9_-]", "_", req.source.rstrip("/").split("/")[-1]) or "local_repo"
+        return await asyncio.to_thread(_sync_index_pipeline, req.source, repo_id)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -89,4 +111,8 @@ async def chat_stream(req: ChatRequest):
             traceback.print_exc()
             yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},  # Disables reverse-proxy buffering
+    )

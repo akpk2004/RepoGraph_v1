@@ -1,3 +1,4 @@
+from functools import lru_cache
 import pickle
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -28,7 +29,8 @@ def get_embeddings() -> HuggingFaceEmbeddings:
     if _embeddings is None:
         _embeddings = HuggingFaceEmbeddings(
             model_name="BAAI/bge-small-en-v1.5",
-            encode_kwargs={"normalize_embeddings": True},
+            model_kwargs={"device": "cpu"},
+            encode_kwargs={"normalize_embeddings": True, "batch_size": 32},
         )
     return _embeddings
 
@@ -36,7 +38,7 @@ def get_embeddings() -> HuggingFaceEmbeddings:
 def get_reranker() -> CrossEncoder:
     global _reranker
     if _reranker is None:
-        _reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+        _reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2", device="cpu")
     return _reranker
 
 
@@ -67,15 +69,17 @@ def index_repository(repo_id: str, files: List[Tuple[str, str, str]], base_dir: 
         collection_name=repo_id,
     )
 
-    bm25 = BM25Retriever.from_documents(docs, k=12)
+    bm25 = BM25Retriever.from_documents(docs, k=10)
     with open(index_dir / "bm25.pkl", "wb") as f:
         pickle.dump(bm25, f)
 
+    # Clear cache if this repo_id was re-indexed
+    load_hybrid_retriever.cache_clear()
     return len(docs)
 
 
 class HybridRetriever:
-    """Reciprocal Rank Fusion (RRF) combining local BM25 + ChromaDB."""
+    """In-memory Reciprocal Rank Fusion (RRF) combining BM25 + ChromaDB."""
 
     def __init__(self, bm25_retriever: BM25Retriever, dense_retriever, weights: Tuple[float, float] = (0.4, 0.6)):
         self.bm25 = bm25_retriever
@@ -102,12 +106,8 @@ class HybridRetriever:
     def invoke(self, query: str) -> List[Document]:
         return self._fuse(self.bm25.invoke(query), self.dense.invoke(query))
 
-    async def ainvoke(self, query: str) -> List[Document]:
-        bm25_docs = await self.bm25.ainvoke(query)
-        dense_docs = await self.dense.ainvoke(query)
-        return self._fuse(bm25_docs, dense_docs)
 
-
+@lru_cache(maxsize=8)
 def load_hybrid_retriever(repo_id: str, base_dir: str = "./data/indexes") -> HybridRetriever:
     index_dir = Path(base_dir) / repo_id
     vectorstore = Chroma(
@@ -115,7 +115,7 @@ def load_hybrid_retriever(repo_id: str, base_dir: str = "./data/indexes") -> Hyb
         embedding_function=get_embeddings(),
         collection_name=repo_id,
     )
-    dense_retriever = vectorstore.as_retriever(search_kwargs={"k": 12})
+    dense_retriever = vectorstore.as_retriever(search_kwargs={"k": 10})
 
     with open(index_dir / "bm25.pkl", "rb") as f:
         bm25_retriever = pickle.load(f)
